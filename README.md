@@ -19,6 +19,10 @@
 2.  xxxx
 3.  xxxx
 
+#### License
+
+本项目采用 PolyForm Noncommercial License 1.0.0。仅允许非商业目的使用、修改和分发；商业用途须另行取得许可。该许可证不是 OSI 批准的开源许可证，详情见 [LICENSE](LICENSE) 与 [官方条款](https://polyformproject.org/licenses/noncommercial/1.0.0)。以上为便于理解的摘要，发生冲突时以 LICENSE 正文为准。
+
 #### 参与贡献
 
 1.  Fork 本仓库

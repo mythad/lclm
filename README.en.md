@@ -18,6 +18,10 @@ Software architecture description
 2.  xxxx
 3.  xxxx
 
+#### License
+
+This project is licensed under the PolyForm Noncommercial License 1.0.0. Use, modification, and redistribution are permitted only for noncommercial purposes; commercial use requires a separate license. This is not an OSI-approved Open Source license. See [LICENSE](LICENSE) and the [official terms](https://polyformproject.org/licenses/noncommercial/1.0.0). This summary is for convenience only; the LICENSE text controls.
+
 #### Contribution
 
 1.  Fork the repository

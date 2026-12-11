@@ -1,6 +1,6 @@
 # 逻辑链语言模型设计书
 
-版本：0.1（概念设计稿）
+版本：0.5（概念设计稿）
 状态：用于讨论与技术验证
 项目：LCLM（Logical Chain Language Model）
 
@@ -681,13 +681,122 @@ Value 区域的初始计算可以并行。协作阶段只在激活子图中运�
 
 该方案验证从零训练原型中的 Key/Value 参数区和相关性协作是否带来可测量收益；随后依据相似度增量融合或扩展区域。
 
-## 20. 结论
+## 21. 未实现部分、拆解分析与建议
 
-LCLM 可以被实现为一种“稀疏逻辑记忆 + 区域协作 + 结构化表达”的语言模型架构。它的关键创新点不应表述为简单的 Key/Value 检索，而应落在以下组合上：
+本节按当前仓库代码状态（`src/lclm/`）区分“已实现的原型能力”和“尚未实现的设计目标”。以下建议是后续方案，不代表已落地。当前项目虚拟环境 `.lclm` 中已提供 PyTorch 2.15.0+cu132 与 NumPy；运行检测显示 CUDA 不可用，因此当前可验证路径是 CPU。代码使用原生 PyTorch 实现，不依赖 Hugging Face Transformers；训练框架、byte tokenizer、JSONL 数据读取和 CLI/API 的其他部分状态见下文。
 
-1. Key 层负责可解释的稀疏路由。
-2. Value 层保存可分层、可更新、可组合的细节能力。
-3. 协作图显式建模支持、补充、冲突和依赖。
-4. 表达层把推理结果转成可验证的自然语言结构。
+### 21.1 真实语言模型骨干与分词器
 
-下一步应先实现 MVP-0，并用一组小型、可解释、带标准答案和证据的数据验证路由与协作，而不是立即训练超大参数模型。
+状态：部分实现。新增 `src/lclm/torch_backend.py` 的原生 PyTorch Decoder-only causal Transformer（可配置层数、维数、上下文、batch、梯度裁剪、CUDA AMP），使用固定 256-byte UTF-8 tokenizer，支持中英混合编码；不依赖 Hugging Face Transformers。现有 NumPy 字符级模型保留为旧实验基线。byte tokenizer 可逆但会把每个 Unicode 字符展开成多个 byte token，序列效率低，尚不是子词 tokenizer；当前小配置和 CPU 环境只适合机制验证，不适合 GB 级预训练。
+
+分析：通用对话、长文本理解和生成需要可扩展模型、训练作业恢复、数据迭代和资源预算。虽有 Transformer 架构，模型规模、数据与训练均不足以达到通用 LLM 能力；不能将“实现 Transformer”视作达到目标。
+
+建议：
+- 按用户约束继续使用原生 PyTorch，不引入 Transformers；可独立选用非 Transformers 的 tokenizer 库，但先以稳定 byte tokenizer 作为无需训练词表的基线。
+- 先确认设备、显存、存储后，通过 `.env` 设 device、batch、context、precision 和日志参数；CPU 仅跑小型功能测试，显存实测后再提高规模。
+- tokenizer、基础 LM、逻辑区模块独立保存/加载，并记录各自版本。
+验收：中英混合文本 UTF-8 round-trip；训练分 batch、保存恢复 optimizer/step；短语料过拟合损失下降；另有未见文本评测，避免以记忆训练样本冒充泛化。
+
+### 21.2 Key/Router 的参数化与训练边界
+
+状态：部分实现。PyTorch 路径用原生 FNN 对内部 Key 参数打分，并提供 query-positive/negative 的独立 softmax 路由更新；答案生成训练调用独立 LM optimizer，因此答案损失不回传 Router。文本查询先经固定 byte n-gram 特征哈希和可训练投影，几何/物理向量作为输入特征。仍未有由语料自动标注路由目标的生产数据管线；当前 Key 参数是各区域向量，不是大规模模型内高效寻址的稀疏子网。
+
+分析：路由效果依赖 query→正区域标注及 hard negative 质量。由于设计决定答案损失不回传 Router，语言模型学到的语言表示与 Router 的语义目标不会端到端对齐，需通过独立路由验证集确保检索质量。
+
+建议：
+- 使用 JSONL 的 query、positive region、hard negatives 训练 Router；测 Recall@K 并审查错误路由。
+- Key 参数更新限于路由监督；LM 与 Router 保持不同 optimizer 和显式梯度边界。
+- TopN=50 为 Key 候选上限，算法实际激活数不得超过 50；明确协作数量参数和实际配置。
+- 先测全量路由的 N、D、延迟和内存曲线，再决定是否优化；任何稀疏加速都与全量基线做召回一致性比较。
+
+验收：独立路由验证集的 Recall@K 高于随机和固定 n-gram 基线；答案训练前后 Router 参数不变；路由 loss 稳定下降。
+
+### 21.3 Value Reader 与可学习 Value 区
+
+状态：已有受监督生成原型，但还非独立结构解码器。`train_value_reader` 把 query/context 映射成结构化 JSON response 的 teacher-forcing 样本；训练 loss 只计 response token，`parse_structured_response` 做 schema 检查。此功能仍复用字符级 byte LM，没有独立 Reader hidden head，也没有可靠保证从新上下文抽出正确 claim/evidence。
+
+分析：response-only mask 避免 prompt token 主导 loss，但小语料训练仅证明模型可以拟合格式和样例，不足以证明抽取准确或证据忠实。验证必须用留出文档，评估 claim exact/F1、证据 precision/recall 和 malformed JSON 率。
+
+建议：
+- 保留 response-only supervised training；整理多领域、中英、否定、条件、冲突样本，并从原文保留 evidence span/source id。
+- 后续拆分 claim extraction 与 answer generation 评估；加入 JSON schema 验证和受限解码/修复重试，但不能静默填造字段。
+- Value vector 有独立 target-vector 更新原型，仍需以来自数据的监督目标替代手工向量 target。
+验收：给定问题和被选 Value，Value Reader 对结构化 claim 的 F1、证据引用正确率达到预先设定基线；更新后旧知识回归不显著退化。
+
+### 21.4 Value 协作图与矛盾处理
+
+状态：部分实现。Value collaboration network 已实现 query/value pair conditioning，messagePassing 结果目前用于 debug trace 和协作处理，但 answer 仍以 Value 原文为主。claim comparator 是确定性 subject/predicate/object 基线，无关系图训练。对否定、时间、条件、来源、单位换算，简单 object unequal 不必然是逻辑矛盾。
+
+分析：相关性可决定信息交换优先级，但单凭相关性高低不能安全判定两个命题矛盾；语义相似并不等价于逻辑冲突。当前输出标记只能作为启发式提示，不可视为事实验证。
+
+建议：
+- 将相关度仅用于决定通信边/权重；冲突检测另建带条件、时间、来源、极性和单位的 claim 对比器。
+- 先实现明确类型的消息（support/refine/depend/conflict/independent）和有限轮数；验证集覆盖同义、否定、条件冲突、时间更新和多跳依赖。
+- 训练之前先做规则基线，再比较小型可学习 cross-attention/GNN；记录边数量和通信轮数。
+验收：类型化关系分类的混淆矩阵达到基准；冲突样本不能静默合并；无关区域通信受控。
+
+### 21.5 Planner、表达器与答案校验
+
+状态：部分实现。当前 plan 只汇总已有 claims/evidence，intent 固定为 `respond`，dependencies 为空；答案主要是 Value 文本拼接并加冲突提示。没有语义到句法的规划器、通用表面生成器或真正的 claim-answer entailment verifier。
+
+分析：普通文本拼接难以保证连贯、去重、语法和完整回答；检查答案非空或存在冲突标志不构成事实校验。调试 trace 展示的是显式数据流，不是模型完整内在思维过程。
+
+建议：
+- Planner 输出有序 claim 节点、依据、依赖、缺失信息、不确定性和 response style；结构需 schema 校验。
+- Surface Generator 使用独立语言 Decoder，将 plan 作为受约束输入；开放式创作允许 plan 弱约束。
+- Verifier 对输出句子逐条做 claim coverage/support 检查；低证据或冲突时输出不确定/澄清，而不是择一断言。
+- 普通模式只返回用户答案；debug 模式返回激活、消息、结构化计划、来源和校验结果，不把自由生成的 chain-of-thought 作为“真实完整推理”。
+验收：结构化计划 schema 通过率、claim 覆盖率、无证据断言率及人工连贯度均单独报告。
+
+### 21.6 几何/物理特征与图文表达
+
+状态：部分接口实现。当前区域可接收固定维向量，几何/物理向量可给路由分数加相似度；没有图像/几何输入编码器、物理量标准化、跨模态对齐训练或图像/图文输出模块。
+
+分析：用调用者预先提供的向量只证明数据入口，不等于模型理解图形或物理关系。不同量纲的物理量未经单位与尺度规范，余弦相似度没有可靠含义。
+
+建议：
+- 先限定 MVP 输入：结构化几何特征（坐标系、单位、形状/拓扑描述）和结构化物理量；明确 JSON schema、单位和缺失值规则。
+- 图像能力后续增加图像编码器与图文对齐数据；不要把原始图像向量和文本 Key 直接混用，需投影到共享空间并验证检索/问答。
+- 输出先支持文本描述和可选结构化绘图指令；真正图文生成需另选模型和媒体协议。
+验收：几何关系、单位转换和物理问题分别建测试集；跨模态 retrieval/描述指标达标后才标记为支持。
+
+### 21.7 训练数据管线、渐进学习与训练规模
+
+状态：基础数据路径部分实现。`src/lclm/data.py` 提供 JSONL 流式读取、文本字段检查、精确去重及确定性 train/validation split；`src/lclm/train.py` 可从零训练、评估 validation loss 并保存 checkpoint。当前未实现大规模并行/分块 tokenization、质量/隐私/版权过滤、近重复语义检测和来源治理。NumPy 原型的 `ingest_text` 仍是空行切分与哈希相似度规则；Torch 路径的 `ingest` 也只是相似度合并/新增，尚无正式聚类和防遗忘回归管线。
+
+分析：真实语料存在编码错误、重复段落、隐私/版权、毒性、跨语言和相互矛盾的时效知识。直接更新相关参数可能覆盖旧能力或扩大区域至不可控。
+
+建议：
+- 建立清洗、语言识别、段落切分、质量过滤、近重复检测、来源/时间记录和 train/validation/test 去重隔离流程。
+- 增量学习分为候选区域匹配、融合/新增决策、参数更新、回归评测、提交版本五步；未通过回归就回滚。
+- 记录每轮数据清单、模型/区域版本、随机种子、训练配置、loss 和评测结果。
+- 设备从 `.env` 读取只作为配置机制；需实现缺失值校验、CPU/GPU 选择、显存检查和日志脱敏。
+验收：数据可重现、模型可恢复到某版本；增量前后旧能力/新能力都有报告；未经验证的数据更新不能覆盖稳定版本。
+
+### 21.8 API、保存/加载与部署
+
+状态：部分实现。新增 `TorchModelAPI` 的进程内 request/response facade，支持指定 checkpoint 路径载入及普通/debug 返回；另有 `python -m lclm.train` JSONL 训练 CLI 和 `.env.example` 配置模板。仍没有 HTTP/gRPC 网络服务器、请求超时/并发策略或完整的格式迁移工具。Torch checkpoint 已原子替换写入，包含 LM、Router、特征投影、协作层、Value 区和 optimizer 状态；还需完善 manifest、版本迁移及校验和。
+
+建议：
+- 保持框架无关 request/response schema，按需为 HTTP adapter 选用轻量服务框架。
+- API 明确 `query/context/debug/geometry/physical` 输入校验、错误码、超时和普通/调试响应 schema。
+- checkpoint manifest 记录 tokenizer、模型、逻辑区域、配置、来源和校验和；仅接受受信任 checkpoint，保持 weights_only 加载。
+- 按机器实际 accelerator 设置 `.env` 的 `LCLM_DEVICE`，不要把 CUDA build 可用误当成当前有 GPU。
+验收：保存-加载前后固定样例路由/答案及所有 optimizer step 一致；坏版本/损坏文件可报清楚错误；API 合同测试通过。
+
+### 21.9 MVP 建议顺序与当前边界
+
+建议按依赖顺序推进，而非同时追求通用能力：
+
+1. 收敛数据/接口 schema，完善检查点 manifest、坏文件校验和全区域/optimizer state round-trip。
+2. 不依赖 Transformers 的原生 PyTorch Decoder-only LM 与 byte tokenizer 已有 baseline；后续在模型/设备预算明确后评估子词 tokenizer 和更大模型规模。
+3. 让 Key/Router 使用独立 query-region 标签训练；补 hard-negative 数据集、Recall@K 验收并保持答案损失梯度隔离。
+4. 扩展 Value Reader，让结构化 claims/evidence 可由训练数据生成；使协作结果实质进入答案 plan/生成，而不只是 debug feature。
+5. 完成语义增量聚类、融合/扩容策略的回归与回滚，增强冲突判别、图文/物理特征基准。
+6. 最后做 HTTP 服务、批处理、性能和多轮对话的规模化测试。
+
+当前主实现为“不依赖 Transformers 的原生 PyTorch 小规模从零训练 LCLM 原型”，旧 NumPy 实现保留为概念测试；不应称为通用语言模型或生产级系统。每阶段按独立指标验收；目前已具备 byte-level causal LM、JSONL 训练入口、区域路由/协作的可训练原型和 checkpoint round-trip，但领域泛化、Value 语义抽取、稳健矛盾验证、规模化训练、HTTP 服务仍未达设计目标。
+
+## 22. 结论
+
+LCLM 的目标架构仍是“Key 路由 + Value 表示 + 区域协作 + 结构化表达”，但当前代码只覆盖其中若干概念验证路径。下一步应优先补齐可训练语言模型骨干、真正的 Value 学习、独立 Router 监督、可靠的 claim/冲突校验和可复现数据管线；图文输出与部署 API 应在模型接口稳定后推进。

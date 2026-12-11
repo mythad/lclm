@@ -1,0 +1,3 @@
+numpy>=2.0,<3
+# Install a PyTorch build matching your system/accelerator from https://pytorch.org/get-started/locally/
+torch>=2.2

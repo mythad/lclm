@@ -685,6 +685,14 @@ Value 区域的初始计算可以并行。协作阶段只在激活子图中运�
 
 本节按当前仓库代码状态（`src/lclm/`）区分“已实现的原型能力”和“尚未实现的设计目标”。以下建议是后续方案，不代表已落地。当前项目虚拟环境 `.lclm` 中已提供 PyTorch 2.15.0+cu132 与 NumPy；运行检测显示 CUDA 不可用，因此当前可验证路径是 CPU。代码使用原生 PyTorch 实现，不依赖 Hugging Face Transformers；训练框架、byte tokenizer、JSONL 数据读取和 CLI/API 的其他部分状态见下文。
 
+### 最近训练运行记录
+
+- 语料：WikiText-2 raw train（English Wikipedia）；从 Salesforce `Salesforce/wikitext` 的 Hugging Face datasets-server 分页取得前 500 行，过滤空白后得 338 条、约 212 KB JSONL。文件：`corpus/wikitext2_sample.jsonl`，逐行记录来源及上游许可证标记；详细获取范围与复现命令见 `corpus/README.md`。
+- 评估隔离：固定 seed 对这 338 条精确去重后按 5% 切分；本次为 321 train / 17 validation，验证样本未用于训练。
+- 模型与设备：从零训练原生 PyTorch byte-level Decoder-only Transformer；hidden size 32、1 层、4 heads、context 64、key dimension 32，CPU，300 optimizer steps。检测到的 MX130 虽有 2 GB 显存，但当前 PyTorch CUDA runtime 不可用，故没有在 GPU 上训练。
+- 结果：训练结束时 CLI validation loss 3.2666；checkpoint `models/wikitext2-sample.pt` 可重新加载，step=300、参数量 22,880。复载后在同一固定拆分上重算 train loss 3.2291、validation loss 3.2666；生成英文 prompt 的结果仍是乱码。
+- 结论与限制：训练管线端到端可运行，但模型未达到语言能力验收，更不代表通用 LLM。WikiText-2 小样本仅用于代码/损失 sanity check；不满足中英通用语料要求。上游许可证标签有版本差异，正式再分发前需确认条款。
+
 ### 21.1 真实语言模型骨干与分词器
 
 状态：部分实现。新增 `src/lclm/torch_backend.py` 的原生 PyTorch Decoder-only causal Transformer（可配置层数、维数、上下文、batch、梯度裁剪、CUDA AMP），使用固定 256-byte UTF-8 tokenizer，支持中英混合编码；不依赖 Hugging Face Transformers。现有 NumPy 字符级模型保留为旧实验基线。byte tokenizer 可逆但会把每个 Unicode 字符展开成多个 byte token，序列效率低，尚不是子词 tokenizer；当前小配置和 CPU 环境只适合机制验证，不适合 GB 级预训练。

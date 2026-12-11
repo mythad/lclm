@@ -211,10 +211,18 @@ class LCLMTrainer:
                 raise ValueError("prompt and response must not be empty")
             p = self.tokenizer.encode(prompt)
             r = self.tokenizer.encode(response)
+            context_size = self.model.config.max_seq_len
+            # Preserve response supervision by retaining only the prompt suffix
+            # that fits before the complete response (trim long responses last).
+            if len(r) > context_size - 1:
+                r = r[: context_size - 1]
+                p = [10]  # newline sentinel keeps a trainable next-byte target
+            else:
+                prompt_budget = context_size - len(r)
+                p = p[-prompt_budget:] if prompt_budget else []
+                if not p:
+                    p = [10]
             sequence = p + r
-            if len(sequence) > self.model.config.max_seq_len + 1:
-                sequence = sequence[: self.model.config.max_seq_len + 1]
-                r = sequence[len(p) :]
             if not r:
                 raise ValueError("response has no trainable tokens within context limit")
             sequences.append(sequence)
@@ -224,21 +232,28 @@ class LCLMTrainer:
         targets = torch.full((len(pairs), max_length - 1), -100, dtype=torch.long)
         for index, (sequence, prompt_length) in enumerate(zip(sequences, prompt_lengths)):
             ids = torch.tensor(sequence, dtype=torch.long)
-            length = len(sequence) - 1
+            length = min(len(sequence) - 1, self.model.config.max_seq_len)
             inputs[index, :length] = ids[:-1]
             targets[index, :length] = ids[1:]
-            # Logit at position prompt_length-2 predicts first response token.
+            # Target at index prompt_length-1 is the first response byte.
             mask_until = max(0, prompt_length - 1)
             targets[index, :mask_until] = -100
         return inputs.to(self.device), targets.to(self.device)
 
-    def train_pairs(self, pairs: list[tuple[str, str]], steps: int = 100) -> list[float]:
+    def train_pairs(self, pairs: list[tuple[str, str]], steps: int = 100, batch_size: int | None = None,
+                    progress_callback=None) -> list[float]:
         if steps < 1:
             raise ValueError("steps must be positive")
-        inputs, targets = self.supervised_batch(pairs)
+        if not pairs:
+            raise ValueError("supervised pairs must not be empty")
+        effective_batch_size = batch_size or self.batch_size
+        if effective_batch_size < 1:
+            raise ValueError("batch_size must be positive")
         self.model.train()
         losses = []
-        for _ in range(steps):
+        for step_index in range(steps):
+            indices = torch.randint(0, len(pairs), (min(effective_batch_size, len(pairs)),)).tolist()
+            inputs, targets = self.supervised_batch([pairs[index] for index in indices])
             self.optimizer.zero_grad(set_to_none=True)
             with torch.autocast(device_type="cuda", dtype=torch.float16, enabled=self._amp_enabled):
                 logits = self.model(inputs)
@@ -250,6 +265,8 @@ class LCLMTrainer:
             self._scaler.update()
             self.step += 1
             losses.append(float(loss.detach().cpu()))
+            if progress_callback is not None:
+                progress_callback({"step": step_index + 1, "total_steps": steps, "global_step": self.step, "loss": losses[-1]})
         return losses
 
     @torch.no_grad()

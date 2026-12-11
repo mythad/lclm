@@ -702,6 +702,15 @@ Value 区域的初始计算可以并行。协作阶段只在激活子图中运�
 - 生成检查：留出 prompt 可生成严格有效 UTF-8，未含 U+FFFD；文本为中文样式但语义不连贯。该结果仅证明训练/加载/验证管线工作，不证明共情能力、临床适用性、安全性或通用对话能力。该模型不可替代心理健康专业人士。
 - 来源与限制：ModelScope 数据卡标示 Apache 2.0，但 README 另列针对模型用途的限制及非商业研究声明；应同时遵循适用许可和数据集/模型条款。`corpus/README.md` 记录来源、处理及复现命令。
 
+### 对话不连贯问题诊断与当前修正
+
+- 原 Web 训练默认把整段多轮文本作为普通 next-byte 语言模型任务，user 与 assistant 的目标没有分开；API 每轮把 history 截断到模型 context 后直接自由生成，无检索机制。低 LM loss 不能代表 assistant response 质量。
+- 对话训练现已改为 SFT prompt/response minibatch：仅对 assistant response 目标计算 loss；长 prompt 从左侧截断，长 response 保留开头到 context 上限；随机 minibatch 采样、实时进度回调与 holdout response-only loss。
+- 加入轻量中文字符/二元组 BM25 检索，检索索引只用训练分割构建并随 checkpoint 旁路保存为 `.retrieval.json`。严格归一化完全相同的问题可返回历史回答；近邻样例默认只注入 prompt 辅助生成，未命中时纯生成，不把低置信相似文本直接冒充答案。
+- 初步检索评测：在 19,996 条 SoulChat 子集按 5% 分出的留出集抽取 100 个问题，以原问题文本是否精确命中作为保守代理指标；分数阈值 0.85 时覆盖约 9%，接受样本中原样问题占比约 44%；阈值 0.95 时覆盖约 4%，接受样本均为原样问题。该指标不是人工语义相关性标注，不能代表真实 Recall@K / Precision@K；当前近邻检索只用于参考生成，不据此直接给出回复。
+- 其他已识别训练问题：模型只有约 25K 参数，byte tokenizer 对中文字符展开为多字节序列，context=128 仅覆盖短片段；仅 8,000 optimizer steps、20K/258K 对话子集；temperature/top-k 与训练超参缺少验证集搜索；随机切分可能有主题重复/近重复泄漏；训练日志没有按轮次聚合 loss、tokens/sec、学习率/梯度监控；缺少可靠多轮上下文训练、人工偏好/安全标注、事实/共情/安全基准与灾难性生成评测。
+- 下一步建议：扩充到全量并按 conversation/source 分组去重与切分；收集并人工标注 query→相关 response relevance，报告 Recall@1/5/10、MRR、nDCG、coverage-risk curve；替换中文切词/字节 baseline 为更高效且独立于 Transformers 的子词 tokenizer；扩大模型/上下文并做 SFT 超参扫描；对心理健康任务增加安全数据集与人工审核，定义拒答/危机转介策略。
+
 ### 21.1 真实语言模型骨干与分词器
 
 状态：部分实现。新增 `src/lclm/torch_backend.py` 的原生 PyTorch Decoder-only causal Transformer（可配置层数、维数、上下文、batch、梯度裁剪、CUDA AMP），使用固定 256-byte UTF-8 tokenizer，支持中英混合编码；不依赖 Hugging Face Transformers。现有 NumPy 字符级模型保留为旧实验基线。byte tokenizer 可逆但会把每个 Unicode 字符展开成多个 byte token，序列效率低，尚不是子词 tokenizer；当前小配置和 CPU 环境只适合机制验证，不适合 GB 级预训练。

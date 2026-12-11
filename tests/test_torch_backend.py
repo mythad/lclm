@@ -15,6 +15,71 @@ from lclm.torch_lclm import TorchLCLM, TorchRegion, TorchModelAPI
 
 
 class TorchBackendTests(unittest.TestCase):
+    def test_chat_retriever_finds_matching_example_and_rejects_unrelated_query(self):
+        from lclm.retrieval import ChatRetriever
+
+        conversations = [
+            "<user> 我最近总是很焦虑，不知道怎么缓解。\n<assistant> 可以尝试缓慢呼吸，并找可信任的人聊聊。",
+            "<user> Python 如何读取 JSON 文件？\n<assistant> 使用 json.load 打开文件后解析。",
+        ]
+        retriever = ChatRetriever.from_conversations(conversations)
+        hit = retriever.search("最近很焦虑，怎样才能缓解？", min_score=0.1)
+        self.assertIsNotNone(hit)
+        assert hit is not None
+        self.assertIn("呼吸", hit["response"])
+        self.assertGreater(hit["score"], 0.1)
+        self.assertIsNone(retriever.search("量子色动力学的拉格朗日量"))
+        held_out = [
+            ("我最近有些焦虑该如何缓解", 0),
+            ("Python怎么读取json文件", 1),
+        ]
+        results = [retriever.search(query, min_score=0.01) for query, _ in held_out]
+        recall_at_one = sum(result is not None and result["index"] == expected
+                            for result, (_, expected) in zip(results, held_out)) / len(held_out)
+        self.assertEqual(recall_at_one, 1.0)
+
+    def test_chat_retriever_updates_by_atomic_add_and_round_trips_json(self):
+        from lclm.retrieval import ChatRetriever
+
+        retriever = ChatRetriever([("我有些焦虑", "可以试试慢呼吸。")])
+        restored = ChatRetriever.from_json(retriever.to_json())
+        before = restored.search("焦虑怎么办", min_score=0.01)
+        self.assertIsNotNone(before)
+        restored.add("如何保存模型?", "调用 model.save(path)。", source_id="doc-2")
+        hit = restored.search("模型保存方式", min_score=0.01)
+        self.assertIsNotNone(hit)
+        assert hit is not None
+        self.assertEqual(hit["source_id"], "doc-2")
+
+    def test_sft_trainer_uses_minibatches_and_reports_progress(self):
+        model = CausalLanguageModel(ModelConfig(vocab_size=256, d_model=8, n_heads=2, n_layers=1, max_seq_len=24))
+        trainer = LCLMTrainer(model, ByteTokenizer(), device="cpu", seed=3)
+        pairs = [(f"<user> 问题{i}\n<assistant>", f"回答{i}。") for i in range(40)]
+        events = []
+        losses = trainer.train_pairs(pairs, steps=4, batch_size=2, progress_callback=events.append)
+        self.assertEqual(len(losses), 4)
+        self.assertEqual([event["step"] for event in events], [1, 2, 3, 4])
+        self.assertEqual(events[-1]["total_steps"], 4)
+
+    def test_sft_trainer_truncates_long_prompts_to_keep_response_targets(self):
+        trainer = LCLMTrainer(
+            CausalLanguageModel(ModelConfig(vocab_size=256, d_model=8, n_heads=2, n_layers=1, max_seq_len=24)),
+            ByteTokenizer(), device="cpu", seed=3,
+        )
+        inputs, targets = trainer.supervised_batch([("问" * 80, "回复")])
+        self.assertLessEqual(inputs.shape[1], 24)
+        self.assertEqual(int((targets != -100).sum()), len("回复".encode("utf-8")))
+        self.assertEqual(int((targets == -100).sum()), inputs.numel() - len("回复".encode("utf-8")))
+
+    def test_sft_truncation_keeps_response_beginning_not_ending(self):
+        trainer = LCLMTrainer(
+            CausalLanguageModel(ModelConfig(vocab_size=256, d_model=8, n_heads=2, n_layers=1, max_seq_len=12)),
+            ByteTokenizer(), device="cpu", seed=3,
+        )
+        _, targets = trainer.supervised_batch([("<assistant>", "ABCDEFGHJKLMN")])
+        predicted = bytes(targets[0][targets[0] != -100].tolist()).decode("utf-8")
+        self.assertEqual(predicted, "ABCDEFGHJKL")
+
     def test_web_json_corpus_reader_streams_and_selects_deterministic_records(self):
         from lclm.web_app import WebConsole
 
@@ -48,6 +113,7 @@ class TorchBackendTests(unittest.TestCase):
                     "<user> 你好\n<assistant> 你好，很高兴认识你。",
                     "<user> 你好呀\n<assistant> 你好，有什么想聊的吗？",
                     "<user> 再见\n<assistant> 再见，祝你一切顺利。",
+                    "<user> 早上好\n<assistant> 早上好，今天也请多关照。",
                 ]), encoding="utf-8",
             )
             server = make_server("127.0.0.1", 0, models_dir=models, corpus_dir=corpora)
@@ -84,6 +150,14 @@ class TorchBackendTests(unittest.TestCase):
                     chat = json.loads(response.read())
                 self.assertTrue(chat["answer"])
                 self.assertIn("model", chat)
+                with urllib.request.urlopen(base + "/api/retrieval", timeout=10) as response:
+                    retrieval = json.loads(response.read())
+                self.assertEqual(retrieval["count"], 3)
+                request = urllib.request.Request(base + "/api/chat", data=json.dumps({"message":"你好"},ensure_ascii=False).encode(), headers={"Content-Type":"application/json"}, method="POST")
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    retrieved_chat = json.loads(response.read())
+                self.assertEqual(retrieved_chat["mode"], "retrieval_example")
+                self.assertIn("很高兴", retrieved_chat["answer"])
             finally:
                 server.shutdown()
                 thread.join(timeout=5)

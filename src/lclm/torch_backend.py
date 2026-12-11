@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass
+import codecs
 import json
 import math
 import os
@@ -182,10 +183,11 @@ class LCLMTrainer:
         self._scaler = torch.amp.GradScaler("cuda", enabled=self._amp_enabled)
 
     def set_corpus(self, text: str) -> None:
-        token_ids = self.tokenizer.encode(text)
-        if len(token_ids) < 2:
+        raw = text.encode("utf-8")
+        if len(raw) < 2:
             raise ValueError("training corpus must contain at least two bytes")
-        self._tokens = torch.tensor(token_ids, dtype=torch.long)
+        # Byte IDs fit in uint8; materialize long indices only for each batch.
+        self._tokens = torch.frombuffer(bytearray(raw), dtype=torch.uint8).clone()
 
     def _batch(self) -> tuple[torch.Tensor, torch.Tensor]:
         if self._tokens is None:
@@ -197,7 +199,7 @@ class LCLMTrainer:
         else:
             starts = torch.randint(0, max_start + 1, (self.batch_size,))
         offsets = torch.arange(context + 1)
-        batch = self._tokens[starts[:, None] + offsets[None, :]].to(self.device)
+        batch = self._tokens[starts[:, None] + offsets[None, :]].to(device=self.device, dtype=torch.long)
         return batch[:, :-1], batch[:, 1:]
 
     def supervised_batch(self, pairs: list[tuple[str, str]]) -> tuple[torch.Tensor, torch.Tensor]:
@@ -258,7 +260,7 @@ class LCLMTrainer:
         loss = F.cross_entropy(logits.reshape(-1, logits.size(-1)), targets.reshape(-1), ignore_index=-100)
         return float(loss.detach().cpu())
 
-    def train_text(self, text: str, steps: int = 100, log_every: int = 0) -> list[float]:
+    def train_text(self, text: str, steps: int = 100, log_every: int = 0, progress_callback=None) -> list[float]:
         if steps < 1:
             raise ValueError("steps must be positive")
         self.set_corpus(text)
@@ -277,6 +279,8 @@ class LCLMTrainer:
             self._scaler.update()
             self.step += 1
             losses.append(float(loss.detach().cpu()))
+            if progress_callback is not None:
+                progress_callback({"step": len(losses), "total_steps": steps, "global_step": self.step, "loss": losses[-1]})
             if log_every and self.step % log_every == 0:
                 print(f"step={self.step} loss={losses[-1]:.4f}")
         return losses
@@ -312,15 +316,46 @@ class LCLMTrainer:
             raise ValueError("invalid generation parameters")
         ids = self.tokenizer.encode(prompt)
         input_ids = torch.tensor([ids or [10]], dtype=torch.long, device=self.device)
+        utf8_decoder = codecs.getincrementaldecoder("utf-8")("strict")
+        for token_id in ids:
+            utf8_decoder.decode(bytes((token_id,)), final=False)
         self.model.eval()
-        for _ in range(max_new_tokens):
+        for step in range(max_new_tokens):
             context = input_ids[:, -self.model.config.max_seq_len :]
             logits = self.model(context)[:, -1, :] / temperature
+            # A byte-level model can otherwise emit malformed UTF-8. Mask only
+            # bytes that make the current prefix invalid; incomplete final
+            # code points remain allowed while generation is in progress.
+            valid_ids = []
+            decoder_state = utf8_decoder.getstate()
+            for token_id in range(self.tokenizer.vocab_size):
+                candidate_decoder = codecs.getincrementaldecoder("utf-8")("strict")
+                candidate_decoder.setstate(decoder_state)
+                try:
+                    candidate_decoder.decode(bytes((token_id,)), final=False)
+                except UnicodeDecodeError:
+                    continue
+                except UnicodeError:
+                    continue
+                pending_bytes = candidate_decoder.getstate()[0]
+                if pending_bytes:
+                    lead = pending_bytes[0]
+                    total_bytes = 2 if lead < 0xE0 else 3 if lead < 0xF0 else 4
+                    remaining_steps = max_new_tokens - step - 1
+                    if total_bytes - len(pending_bytes) > remaining_steps:
+                        continue
+                valid_ids.append(token_id)
+            if not valid_ids:
+                raise RuntimeError("no valid UTF-8 byte can complete generation")
+            invalid_mask = torch.ones_like(logits, dtype=torch.bool)
+            invalid_mask[:, valid_ids] = False
+            logits = logits.masked_fill(invalid_mask, float("-inf"))
             if top_k is not None and top_k < logits.size(-1):
                 threshold = torch.topk(logits, top_k, dim=-1).values[:, -1, None]
                 logits = logits.masked_fill(logits < threshold, float("-inf"))
             probabilities = torch.softmax(logits, dim=-1)
             next_id = torch.multinomial(probabilities, num_samples=1)
+            utf8_decoder.decode(bytes((int(next_id.item()),)), final=False)
             input_ids = torch.cat((input_ids, next_id), dim=1)
         generated = input_ids[0].tolist()
         return self.tokenizer.decode(generated)

@@ -688,10 +688,19 @@ Value 区域的初始计算可以并行。协作阶段只在激活子图中运�
 ### 最近训练运行记录
 
 - 语料：WikiText-2 raw train（English Wikipedia）；从 Salesforce `Salesforce/wikitext` 的 Hugging Face datasets-server 分页取得前 500 行，过滤空白后得 338 条、约 212 KB JSONL。文件：`corpus/wikitext2_sample.jsonl`，逐行记录来源及上游许可证标记；详细获取范围与复现命令见 `corpus/README.md`。
-- 评估隔离：固定 seed 对这 338 条精确去重后按 5% 切分；本次为 321 train / 17 validation，验证样本未用于训练。
-- 模型与设备：从零训练原生 PyTorch byte-level Decoder-only Transformer；hidden size 32、1 层、4 heads、context 64、key dimension 32，CPU，300 optimizer steps。检测到的 MX130 虽有 2 GB 显存，但当前 PyTorch CUDA runtime 不可用，故没有在 GPU 上训练。
-- 结果：训练结束时 CLI validation loss 3.2666；checkpoint `models/wikitext2-sample.pt` 可重新加载，step=300、参数量 22,880。复载后在同一固定拆分上重算 train loss 3.2291、validation loss 3.2666；生成英文 prompt 的结果仍是乱码。
-- 结论与限制：训练管线端到端可运行，但模型未达到语言能力验收，更不代表通用 LLM。WikiText-2 小样本仅用于代码/损失 sanity check；不满足中英通用语料要求。上游许可证标签有版本差异，正式再分发前需确认条款。
+- 评估隔离：固定 seed 对这 338 条精确去重后按 5% 切分；本次为 321 train / 17 validation，验证样本未参与训练。
+- 模型与设备：从零训练原生 PyTorch byte-level Decoder-only Transformer；hidden size 32、1 层、4 heads、context 64、key dimension 32，CPU，3000 optimizer steps。检测到的 MX130 虽有 2 GB 显存，但当前 PyTorch CUDA runtime 不可用，故没有在 GPU 上训练。
+- 结果：训练结束时 CLI validation loss 2.4695（3000 步；此前 300 步为 3.2666），checkpoint `models/wikitext2-sample.pt` 可重新加载，step=3000、参数量 22,880。UTF-8 输出已增加合法前缀约束；随机生成的英文仍不可读，表现为英文样式的碎片和乱码词。
+- 结论与限制：训练管线端到端可运行，但模型未达到语言能力验收，更不代表通用 LLM。更低的 validation loss 不能保证自然语言生成质量；WikiText-2 小样本仅用于代码/损失 sanity check，不满足中英通用语料要求。上游许可证标签有版本差异，正式再分发前需确认条款。
+
+### SoulChat 训练运行记录
+
+- 数据：`corpus/SoulChatCorpus-sft-multi-Turn.json` 有 258,353 段多轮对话；本次采用固定 SHA-256 顺序抽取的 20,000 段，过滤不完整样例后输出 19,996 段到 `corpus/soulchat_sample.jsonl`（约 49 MB）。原始 JSON 约 907 MB。对话按 `<user>`、`<assistant>` turn 拼成文本；未做心理内容适用性标注。
+- 划分：精确去重后按 seed=42、5% holdout 划分；19,996 条中 train=18,996、validation=1,000。训练不读取验证文本作梯度更新。
+- 模型：从零训练，hidden size 32、1 层、4 heads、context 128、key dimension 32，24,928 参数，CPU 8,000 steps。设备当前 CUDA unavailable。
+- 指标：相同 seed 随机初始化模型的 validation byte-level cross-entropy=5.5503；训练后=1.9984。checkpoint `models/soulchat-sample.pt` 重载确认 step=8000、参数量 24,928，重算验证 loss=1.9984。
+- 生成检查：留出 prompt 可生成严格有效 UTF-8，未含 U+FFFD；文本为中文样式但语义不连贯。该结果仅证明训练/加载/验证管线工作，不证明共情能力、临床适用性、安全性或通用对话能力。该模型不可替代心理健康专业人士。
+- 来源与限制：ModelScope 数据卡标示 Apache 2.0，但 README 另列针对模型用途的限制及非商业研究声明；应同时遵循适用许可和数据集/模型条款。`corpus/README.md` 记录来源、处理及复现命令。
 
 ### 21.1 真实语言模型骨干与分词器
 

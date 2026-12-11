@@ -808,3 +808,68 @@ Value 区域的初始计算可以并行。协作阶段只在激活子图中运�
 ## 22. 结论
 
 LCLM 的目标架构仍是“Key 路由 + Value 表示 + 区域协作 + 结构化表达”，但当前代码只覆盖其中若干概念验证路径。下一步应优先补齐可训练语言模型骨干、真正的 Value 学习、独立 Router 监督、可靠的 claim/冲突校验和可复现数据管线；图文输出与部署 API 应在模型接口稳定后推进。
+
+## 23. 使用 SoulChat 语料训练与测试
+
+语料来源为 `corpus/SoulChatCorpus-sft-multi-Turn.json`（ModelScope `YIRONGCHEN/SoulChatCorpus`，原文件约 907 MB）。为控制 CPU 训练成本，本次从全量 258,353 段对话中按固定 SHA-256 顺序取 20,000 段，转换到 `corpus/soulchat_sample.jsonl`。复现数据说明、许可提醒和完整命令见 `corpus/README.md`。
+
+训练 8,000 步后，留出集 1,000 段的 byte-level validation loss 为 1.9984；同 seed 随机初始化模型在相同验证集上的 loss 为 5.5503。checkpoint 保存在 `models/soulchat-sample.pt`（参数量 24,928），可用 `TorchLCLM.load()` 加载并生成。留出对话生成虽为有效 UTF-8，但内容不连贯；这只是训练管线和 loss 的验证，不是共情、安全或临床能力评估。该数据涉及心理健康对话，模型输出不可替代专业人士意见。
+
+## 24. 加载并测试已训练模型
+
+当前示例 checkpoint 为 `models/soulchat-sample.pt`。从仓库根目录执行以下命令，在 CPU 上加载并生成文本：
+
+```bash
+PYTHONPATH=src ./.lclm/bin/python - <<'PY'
+from lclm.torch_lclm import TorchLCLM
+
+model = TorchLCLM.load("models/soulchat-sample.pt", device="cpu")
+print("training step:", model.trainer.step)
+print("parameter count:", model.model.num_parameters())
+print(model.generate("<user> 我最近总是很焦虑，不知道怎么缓解。\n<assistant>", max_new_tokens=80, temperature=0.7, top_k=20))
+PY
+```
+
+训练后 checkpoint 默认保存在 `models/` 下；如需使用其它文件，只需将 `TorchLCLM.load()` 的路径改成对应 checkpoint 路径。CPU 是默认可用设备；只有在 PyTorch 能检测到 CUDA 时才指定 `device="cuda"`。
+
+### HTTP API
+
+启动服务：
+
+```bash
+PYTHONPATH=src ./.lclm/bin/python -m lclm.serve \
+  --checkpoint models/soulchat-sample.pt \
+  --host 127.0.0.1 --port 8000 --device cpu
+```
+
+服务启动后，在另一个终端请求生成：
+
+```bash
+curl -X POST http://127.0.0.1:8000/generate \
+  -H 'Content-Type: application/json' \
+  -d '{"query":"The game","max_new_tokens":80,"debug":true}'
+```
+
+响应为 JSON；`answer` 是生成文本，`debug: true` 会额外包含结构化运行轨迹。按 `Ctrl+C` 停止服务。
+
+### Web 实验台
+
+启动本地 Web 页面（默认只监听本机 `127.0.0.1:8001`）：
+
+```bash
+PYTHONPATH=src ./.lclm/bin/python -m lclm.web_app --host 127.0.0.1 --port 8001 --device cpu
+```
+
+浏览器打开 `http://127.0.0.1:8001`。页面可加载 `models/` 中已有 `.pt` checkpoint、进行多轮对话测试、选择 `corpus/` 下 JSON/JSONL 语料开始后台训练，并查看步数、实时 loss、验证 loss 和训练样本数。大型 SoulChat JSON 会流式解析并按 seed 抽取最多 20,000 条对话，避免将约 907 MB 原文件整体载入内存；Web 训练输出新 checkpoint，不覆盖源模型。训练完成后可刷新模型列表并加载新模型。
+
+该页面是单用户本机实验工具，不包含认证；不要将监听地址改为公网接口或暴露到不可信网络。SoulChat 等心理健康语料生成内容未经临床验证，不能作为专业建议。
+
+运行项目测试：
+
+```bash
+PYTHONPATH=src ./.lclm/bin/python -m unittest discover -s tests -v
+```
+
+### 能力说明
+
+`wikitext2-sample.pt` 是在 WikiText-2 英文训练子集上训练的小型验证模型，不是通用语言模型。它用于测试 checkpoint 加载和生成路径；即使训练 loss 下降，生成文本仍可能不可读。UTF-8 字节生成会经过合法性约束，但这只能避免无效 UTF-8 字节，不能提升模型本身的语言能力。

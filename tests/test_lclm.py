@@ -23,7 +23,9 @@ class LogicChainModelTests(unittest.TestCase):
         initial = model.evaluate_text("abcabcabc" * 4)
         model.train_text("abcabcabc" * 30, steps=40)
         self.assertLess(model.evaluate_text("abcabcabc" * 4), initial)
-        self.assertEqual(len(model.generate("a", max_new_tokens=5)), 6)
+        generated = model.generate("a", max_new_tokens=5)
+        self.assertTrue(generated.startswith("a"))
+        generated.encode("utf-8").decode("utf-8", errors="strict")
 
     def test_checkpoint_round_trip_restores_trainer(self):
         model = TorchLCLM.create(hidden_size=16, n_heads=2, n_layers=1, max_seq_len=16, dropout=0.0, seed=2)

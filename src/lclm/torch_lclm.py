@@ -247,9 +247,9 @@ class TorchLCLM:
             raise ValueError("evidence entries must be strings")
         return payload
 
-    def train_text(self, text: str, steps: int = 100) -> list[float]:
+    def train_text(self, text: str, steps: int = 100, progress_callback=None) -> list[float]:
         # LM optimizer owns only LM parameters; router/value/collaboration are isolated.
-        return self.trainer.train_text(text, steps=steps)
+        return self.trainer.train_text(text, steps=steps, progress_callback=progress_callback)
 
     def evaluate_text(self, text: str) -> float:
         return self.trainer.evaluate_text(text)

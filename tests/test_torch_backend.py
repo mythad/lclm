@@ -15,6 +15,127 @@ from lclm.torch_lclm import TorchLCLM, TorchRegion, TorchModelAPI
 
 
 class TorchBackendTests(unittest.TestCase):
+    def test_web_json_corpus_reader_streams_and_selects_deterministic_records(self):
+        from lclm.web_app import WebConsole
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "large.json"
+            items = [
+                {"id": 1, "messages": [{"role": "user", "content": "问"}, {"role": "assistant", "content": "答"}]},
+                {"id": 2, "messages": [{"role": "user", "content": "长" * 70000}, {"role": "assistant", "content": "回答"}]},
+                {"id": 3, "messages": [{"role": "user", "content": "你好"}, {"role": "assistant", "content": "你好呀"}]},
+            ]
+            path.write_text(json.dumps(items, ensure_ascii=False), encoding="utf-8")
+            console = WebConsole(Path(directory) / "models", Path(directory) / "corpus")
+            first = console._read_corpus(path, max_records=2, seed=7)
+            second = console._read_corpus(path, max_records=2, seed=7)
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), 2)
+        self.assertTrue(all(text.startswith("<user>") and "<assistant>" in text for text in first))
+
+    def test_web_console_trains_loads_and_chats_through_http_api(self):
+        from lclm.web_app import make_server
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            models = root / "models"
+            corpora = root / "corpus"
+            models.mkdir()
+            corpora.mkdir()
+            corpus = corpora / "tiny.jsonl"
+            corpus.write_text(
+                "".join(json.dumps({"text": text}) + "\n" for text in [
+                    "<user> 你好\n<assistant> 你好，很高兴认识你。",
+                    "<user> 你好呀\n<assistant> 你好，有什么想聊的吗？",
+                    "<user> 再见\n<assistant> 再见，祝你一切顺利。",
+                ]), encoding="utf-8",
+            )
+            server = make_server("127.0.0.1", 0, models_dir=models, corpus_dir=corpora)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            base = f"http://127.0.0.1:{server.server_port}"
+            try:
+                with urllib.request.urlopen(base + "/", timeout=10) as response:
+                    self.assertIn(b"LCLM", response.read())
+                request = urllib.request.Request(
+                    base + "/api/train",
+                    data=json.dumps({"corpus": "tiny.jsonl", "steps": 2, "hidden_size": 8, "n_heads": 2,
+                                     "n_layers": 1, "context": 32, "validation_fraction": 0.34}).encode(),
+                    headers={"Content-Type": "application/json"}, method="POST",
+                )
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    job = json.loads(response.read())
+                self.assertIn("job_id", job)
+                import time
+                deadline = time.time() + 30
+                while time.time() < deadline:
+                    with urllib.request.urlopen(base + "/api/train/status", timeout=10) as response:
+                        status = json.loads(response.read())
+                    if status["status"] in ("completed", "failed"):
+                        break
+                    time.sleep(0.1)
+                self.assertEqual(status["status"], "completed", status)
+                self.assertTrue((models / status["checkpoint"]).exists())
+                request = urllib.request.Request(base + "/api/load", data=json.dumps({"model": status["checkpoint"]}).encode(), headers={"Content-Type":"application/json"}, method="POST")
+                with urllib.request.urlopen(request, timeout=10) as response:
+                    self.assertEqual(json.loads(response.read())["loaded"], status["checkpoint"])
+                request = urllib.request.Request(base + "/api/chat", data=json.dumps({"message":"你好"},ensure_ascii=False).encode(), headers={"Content-Type":"application/json"}, method="POST")
+                with urllib.request.urlopen(request, timeout=20) as response:
+                    chat = json.loads(response.read())
+                self.assertTrue(chat["answer"])
+                self.assertIn("model", chat)
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+                server.server_close()
+
+    def test_corpus_storage_uses_one_byte_per_token(self):
+        trainer = LCLMTrainer(
+            CausalLanguageModel(ModelConfig(vocab_size=256, d_model=8, n_heads=2, n_layers=1, max_seq_len=8)),
+            ByteTokenizer(), device="cpu",
+        )
+        trainer.set_corpus("中文")
+        self.assertIsNotNone(trainer._tokens)
+        assert trainer._tokens is not None
+        self.assertEqual(trainer._tokens.dtype, torch.uint8)
+        self.assertEqual(trainer._tokens.numel(), len("中文".encode("utf-8")))
+
+    def test_byte_generation_never_emits_invalid_utf8(self):
+        class InvalidByteBiasedModel(CausalLanguageModel):
+            def forward(self, token_ids):
+                logits = torch.full((token_ids.shape[0], token_ids.shape[1], 256), -100.0, device=token_ids.device)
+                logits[:, :, 0xFF] = 100.0
+                logits[:, :, ord("A")] = 10.0
+                return logits
+
+        tokenizer = ByteTokenizer()
+        model = InvalidByteBiasedModel(ModelConfig(vocab_size=256, d_model=8, n_heads=2, n_layers=1, max_seq_len=16))
+        trainer = LCLMTrainer(model, tokenizer, device="cpu", seed=4)
+        output = trainer.generate("", max_new_tokens=8, temperature=1.0, top_k=1)
+        output.encode("utf-8").decode("utf-8", errors="strict")
+        self.assertNotIn("\ufffd", output)
+
+    def test_byte_generation_does_not_end_inside_multibyte_character(self):
+        class LeadingByteModel(CausalLanguageModel):
+            def forward(self, token_ids):
+                logits = torch.full((token_ids.shape[0], token_ids.shape[1], 256), -100.0, device=token_ids.device)
+                logits[:, :, 0xE4] = 100.0  # UTF-8 lead byte for a three-byte code point.
+                logits[:, :, ord("A")] = 10.0
+                return logits
+
+        model = LeadingByteModel(ModelConfig(vocab_size=256, d_model=8, n_heads=2, n_layers=1, max_seq_len=16))
+        trainer = LCLMTrainer(model, ByteTokenizer(), device="cpu", seed=6)
+        output = trainer.generate("", max_new_tokens=1, temperature=1.0, top_k=1)
+        output.encode("utf-8").decode("utf-8", errors="strict")
+        self.assertNotIn("\ufffd", output)
+
+    def test_generation_with_multibyte_prompt_preserves_valid_utf8(self):
+        model = CausalLanguageModel(ModelConfig(vocab_size=256, d_model=8, n_heads=2, n_layers=1, max_seq_len=16))
+        trainer = LCLMTrainer(model, ByteTokenizer(), device="cpu", seed=5)
+        output = trainer.generate("问题：", max_new_tokens=12, temperature=0.8, top_k=8)
+        self.assertEqual(output[:3], "问题：")
+        output.encode("utf-8").decode("utf-8", errors="strict")
+
     def test_http_handler_exposes_model_request_response_contract(self):
         from lclm.http_api import make_server
 
